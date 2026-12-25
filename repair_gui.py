@@ -1,7 +1,4 @@
 import ctypes
-import sys
-import json
-import os
 import traceback
 
 def SetDPIAware():
@@ -18,59 +15,39 @@ SetDPIAware()
 import time
 import threading
 import win32gui
-import win32ui
+import win32api
+import win32file
 import win32con
+from ntsecuritycon import FILE_APPEND_DATA
 from datetime import datetime
 from PIL import Image
+from contextlib import ExitStack
 import tkinter as tk
+from tkinter import messagebox, simpledialog
+import sys
+import reset_password
+from location_pool import BASE, WORKBOOK, check_availability, choose_location, read_config, read_codes, reset_locations
 from tkinter import font as tkfont
 from pywinauto import Application, Desktop
 
 # ============================================================
-#  CONFIG
-# ============================================================
-CONFIG_FILE = os.path.join(os.path.dirname(__file__), "config.json")
-
-def LoadConfig():
-    if getattr(sys, "frozen", False):
-        base_dir = os.path.dirname(sys.executable)
-    else:
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-
-    config_path = os.path.join(base_dir, "config.json")
-
-    if not os.path.exists(config_path):
-        default = {
-            "PHENOMENON_VALUE": "Appearance",
-            "FAILURE_CODE":     "F173",
-            "LOCATION":         "C801",
-            "DUTY_CODE":        "Process",
-            "REASON_CODE":      "SOLDERING--SOLDERING",
-            "HANDLING":         "Touchup",
-            "DUTY_DEPARTMENT":  "ME"
-        }
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(default, f, indent=4, ensure_ascii=False)
-        return default
-
-    with open(config_path, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-# ============================================================
 #  COLOR PALETTE
 # ============================================================
-BG_DARK   = "#0e0f11"
-BG_PANEL  = "#16181c"
-BG_INPUT  = "#1e2128"
-BORDER    = "#2a2d35"
-AMBER     = "#f5a623"
-AMBER_DIM = "#7a5212"
-GREEN     = "#3ddc84"
-RED_ERR   = "#ff4f4f"
-TEXT_PRI  = "#e8eaf0"
-TEXT_SEC  = "#6b7280"
-TEXT_MONO = "#a8b0c0"
-BLUE      = "#4ea8f5"
+BG_PAGE   = "#F8FAFC"
+BG_PANEL  = "#FFFFFF"
+BG_INPUT  = BG_PANEL
+BORDER    = "#CBD5E1"
+TEXT_PRI  = "#0F172A"
+TEXT_SEC  = "#64748B"
+TEXT_MONO = TEXT_PRI
+
+# Background, accent, and text for each status.
+BLUE_BG, BLUE, BLUE_HOVER = "#EFF6FF", "#2563EB", "#1E40AF"
+RED_BG, RED_ERR, RED_TEXT = "#FEF2F2", "#DC2626", "#991B1B"
+GREEN_BG, GREEN, GREEN_TEXT = "#F0FDF4", "#16A34A", "#166534"
+YELLOW_BG, AMBER, YELLOW_TEXT = "#FEFCE8", "#EAB308", "#854D0E"
+STATUS_BG = {BLUE: BLUE_BG, GREEN: GREEN_BG, AMBER: YELLOW_BG, RED_ERR: RED_BG}
+STATUS_TEXT = {BLUE: BLUE_HOVER, GREEN: GREEN_TEXT, AMBER: YELLOW_TEXT, RED_ERR: RED_TEXT}
 
 # ============================================================
 #  DPI HELPER
@@ -94,54 +71,59 @@ def GetDPI():
 #  GRAB WINDOW
 # ============================================================
 
-def GrabWindow(hwnd, rect=None):
-    '''
-    Capture image relative to window and DPI scaling needs to be 100%
+def capture_grid(main_form, grid):
+    """Render only the child grid client area, independent of desktop offsets."""
+    hwnd = grid.handle
+    if not win32gui.IsChild(main_form.handle, hwnd) or not win32gui.IsWindowVisible(hwnd):
+        raise RuntimeError("Error grid is not visible inside the selected Repair-Rev window")
+    _, _, width, height = win32gui.GetClientRect(hwnd)
+    if width < 60 or height < 40:
+        raise RuntimeError("Error grid too small to capture")
 
-    '''
-    # absolute window rect
-    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-    win_w = right  - left
-    win_h = bottom - top
+    with ExitStack() as cleanup:
+        dc = win32gui.GetDC(hwnd)
+        cleanup.callback(win32gui.ReleaseDC, hwnd, dc)
+        bitmap = win32gui.CreateCompatibleBitmap(dc, width, height)
+        cleanup.callback(win32gui.DeleteObject, bitmap)
+        target = win32gui.CreateCompatibleDC(dc)
+        cleanup.callback(win32gui.DeleteDC, target)
+        old = win32gui.SelectObject(target, bitmap)
+        cleanup.callback(win32gui.SelectObject, target, old)
+        # PW_CLIENTONLY excludes the grid border and scrollbars.
+        if not ctypes.windll.user32.PrintWindow(
+                ctypes.c_void_p(hwnd), ctypes.c_void_p(target), 1):
+            raise RuntimeError("Repair-Rev could not render the error grid")
+        data = ctypes.create_string_buffer(width * height * 4)
+        size = ctypes.windll.gdi32.GetBitmapBits(ctypes.c_void_p(int(bitmap)), len(data), data)
+        if size != len(data):
+            raise RuntimeError("Incomplete grid image. Check display color depth.")
+        return Image.frombytes("RGB", (width, height), data.raw, "raw", "BGRX", 0, 1)
 
-    hwnd_dc = win32gui.GetWindowDC(hwnd)
-    mfc_dc  = win32ui.CreateDCFromHandle(hwnd_dc)
-    save_dc = mfc_dc.CreateCompatibleDC()
 
-    bmp = win32ui.CreateBitmap()
-    bmp.CreateCompatibleBitmap(mfc_dc, win_w, win_h)
-    save_dc.SelectObject(bmp)
-    ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
+def first_red_row(img):
+    width, height = img.size
+    if width < 60 or height < 40:
+        raise ValueError("Error grid too small")
+    # The Error Code header contains dark text on a light background.
+    header = img.crop((width * 3 // 10, 3, width * 65 // 100, 21)).convert("L")
+    low, high = header.getextrema()
+    if low > 150 or high < 180:
+        raise ValueError("Missing grid header or invalid capture. Check debug_grid.png")
+    pixels = img.load()
+    start = None
+    for y in range(height):
+        if sum(is_red_bg(*pixels[x, y]) for x in range(width)) > width * 0.05:
+            if start is None:
+                start = y
+        elif start is not None:
+            if y - start >= 3:
+                return (start + y - 1) // 2
+            start = None
+    if start is not None and height - start >= 3:
+        return (start + height - 1) // 2
+    return None
 
-    bmp_info = bmp.GetInfo()
-    bmp_bits = bmp.GetBitmapBits(True)
-    img = Image.frombuffer(
-        "RGB",
-        (bmp_info["bmWidth"], bmp_info["bmHeight"]),
-        bmp_bits, "raw", "BGRX", 0, 1
-    )
 
-    win32gui.DeleteObject(bmp.GetHandle())
-    save_dc.DeleteDC()
-    mfc_dc.DeleteDC()
-    win32gui.ReleaseDC(hwnd, hwnd_dc)
-
-    if rect is not None:
-        # relative to window
-        crop_l = max(rect.left  - left, 0)
-        crop_t = max(rect.top   - top,  0)
-        crop_r = min(rect.right - left, win_w)
-        crop_b = min(rect.bottom- top,  win_h)
-        img = img.crop((crop_l, crop_t, crop_r, crop_b))
-        print(f"[DEBUG] Crop rel=({crop_l},{crop_t},{crop_r},{crop_b}) "
-              f"size={img.width}x{img.height}px")
-
-    img.save("debug_grid.png")
-    return img
-
-# ============================================================
-#  COLOR HELPER
-# ============================================================
 def is_red_bg(r, g, b):
     '''
     Dynamic red detection
@@ -211,7 +193,7 @@ def FindErrorCodeDBGrid(main_form):
     all_grids = []
     for child in main_form.descendants():
         try:
-            if child.class_name() == "TDBGrid":
+            if child.class_name() == "TDBGrid" and child.is_visible():
                 all_grids.append(child)
         except Exception:
             pass
@@ -249,26 +231,13 @@ def FindErrorCodeEdit(main_form):
             pass
 
     for edit in all_edits:
-        try:
-            text = edit.texts()[0].strip()
-            if not text:
-                continue
-            if text.startswith('F') or len(text) <= 12:
-                if "height" in text.lower() or " " in text:
-                    continue
-                return edit
-        except Exception:
-            pass
-
-    if len(all_edits) > 0:
-        return all_edits[0]
-
+        value = edit.texts()[0].strip()
+        if ((len(value) == 12 and value.startswith("0") and value.isdigit())
+                or (value.startswith("F") and value[1:].isdigit())):
+            return edit
     return None
 
 
-# ============================================================
-#  REPAIR WINDOW ACTIONS
-# ============================================================
 def SelectPhenomenon(repair_win_handle, value):
     '''
     Select the phenomenon from the dropdown in the Repair Window by detecting first char.
@@ -420,6 +389,19 @@ def FillDutyCombos(form, duty_code, reason_code, handling, duty_department, log_
             except Exception as e:
                 log_fn(f"  │  └ ✗ Failed: {e}", RED_ERR)
 
+def complete_repair(form, main_form, log_fn, *, test_mode):
+    if test_mode:
+        cancel = form.child_window(title_re=r"(?i)^&?Cancel$")
+        cancel.wait("visible enabled", timeout=3)
+        cancel.click()
+        form.wait_not("visible", timeout=5)
+        log_fn("TEST: Cancel clicked. Finish skipped. Location usage unchanged.", BLUE)
+        return
+    ClickOK(form)
+    form.wait_not('visible', timeout=5)
+    ClickFinish(main_form, log_fn)
+
+
 def ClickOK(form):
     '''
     Click the OK button on the form.
@@ -432,62 +414,30 @@ def ClickOK(form):
         raise
 
 def ClickFinish(main_form, log_fn):
+    for button in main_form.descendants():
+        if (button.class_name() == "TBitBtn" and button.window_text() == "Finish"
+                and button.is_visible() and button.is_enabled()):
+            button.click_input()
+            log_fn("Finish clicked. Checking for serial entry...", BLUE)
+            return
+    raise RuntimeError("Finish unavailable. Check Repair-Rev before retrying.")
+
+
+def repair_outcome(main, entry):
     try:
-        log_fn("· Waiting for Repair Window to close...", BLUE)
-        start = time.time()
-        while time.time() - start < 5:
-            wins = Desktop(backend="win32").windows(title_re=r"^Repair Window")
-            if not wins:
-                break
-            time.sleep(0.3)
-        log_fn("✓ Repair Window closed", GREEN)
+        main.wait_not("visible", timeout=6)
+        for control in (entry.child_window(title="Repair", class_name="TBitBtn", found_index=0),
+                        entry.child_window(class_name="TEdit", found_index=0)):
+            control.wait("ready", timeout=3)
+    except Exception:
+        return "CHECK REPAIR-REV", AMBER
+    return "REPAIR SUBMITTED", GREEN
 
-        # ── หา Finish ทุกตัว แล้วเลือกตัวที่ visible+enabled ──
-        all_finish = []
-        for c in main_form.descendants():
-            try:
-                if (c.class_name() == "TBitBtn" and
-                        c.texts()[0] == "Finish"):
-                    r = c.rectangle()
-                    vis = c.is_visible()
-                    ena = c.is_enabled()
-                    log_fn(f"  · Finish found top={r.top} vis={vis} ena={ena}", BLUE)
-                    all_finish.append((c, vis, ena))
-            except:
-                pass
 
-        # เลือกตัวที่ visible และ enabled
-        target = None
-        for c, vis, ena in all_finish:
-            if vis and ena:
-                target = c
-                break
-
-        # fallback: enabled อย่างเดียว
-        if not target:
-            for c, vis, ena in all_finish:
-                if ena:
-                    target = c
-                    break
-
-        if target:
-            target.click_input()  # ← ใช้ click_input แทน click
-            log_fn("✓ Finish clicked", GREEN)
-            time.sleep(0.5)
-        else:
-            log_fn("⚠ No clickable Finish button found", AMBER)
-
-    except Exception as e:
-        log_fn(f"✗ ClickFinish error: {e}", RED_ERR)
-        print(traceback.format_exc(), RED_ERR)
-
-# ============================================================
-#  CORE
-# ============================================================
-def GetFirstRedErrorCode(main_form, phenomenon_value, sn,
-                         failure_code, location,
+def GetFirstRedErrorCode(main_form, phenomenon_value,
+                         failure_code,
                          duty_code, reason_code, handling, duty_department,
-                         log_fn, status_fn):
+                         log_fn, status_fn, *, test_mode):
     '''
     UI flow to detect red row, click it, read error code, open Repair Window, fill details, and submit.
     
@@ -502,60 +452,30 @@ def GetFirstRedErrorCode(main_form, phenomenon_value, sn,
     target_grid = FindErrorCodeDBGrid(main_form)
     if not target_grid:
         log_fn("  └ ✗ Error Code Grid not found", RED_ERR)
-        return None, False
-    log_fn(f"  └ ✓ Grid found at {target_grid.rectangle()}", GREEN)
-
-    grid_rect = target_grid.rectangle()
-
-    # ── Step 2: Capture ─────────────────────────────────────
-    status_fn("CAPTURING", AMBER)
-    log_fn("  ┌ Step 2/7 · Capturing window image...", BLUE)
-    img = GrabWindow(main_form.handle, rect=grid_rect)
-    pixels        = img.load()
-    width, height = img.size
-    log_fn(f"  └ ✓ Captured {width}x{height}px  (saved: debug_grid.png)", GREEN)
-
-    # ── Step 3: Scan red row ─────────────────────────────────
+        raise RuntimeError("Error Code Grid not found")
     status_fn("SCANNING", AMBER)
-    log_fn("  ┌ Step 3/7 · Scanning for red highlighted row...", BLUE)
-
-    # sample RGB เพื่อ debug บนเครื่องอื่น
-    log_fn("  │ Sampling pixel colors (first 60px):", BLUE)
-    for y in range(0, min(height, 60), 6):
-        sample_colors = []
-        for x in range(0, width, max(width // 5, 1)):
-            r, g, b = pixels[x, y]
-            sample_colors.append(f"({r},{g},{b})")
-        log_fn(f"  │  y={y:3d} → {' '.join(sample_colors)}", TEXT_SEC)
-
-    first_red_y = None
-    max_pct     = 0.0
-
-    for y in range(height):
-        red_count = sum(1 for x in range(width) if is_red_bg(*pixels[x, y]))
-        pct       = red_count / width * 100
-        if pct > max_pct:
-            max_pct = pct
-        if pct > 5.0 and first_red_y is None:
-            first_red_y   = grid_rect.top + y
-            found_red_row = True
-            log_fn(f"  └ ✓ Red row at screen Y={first_red_y} "
-                   f"({red_count}/{width}px = {pct:.1f}%)", GREEN)
-
-    if not found_red_row:
-        log_fn(f"  └ ℹ No red rows found "
-               f"(max red% across all rows = {max_pct:.1f}%) → PASS", GREEN)
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.4)
+        img = capture_grid(main_form, target_grid)
+        debug_path = BASE / "debug_grid.png"
+        img.save(debug_path)
+        log_fn(f"Grid capture {attempt + 1} saved to {debug_path}", BLUE)
+        row = first_red_row(img)
+        if row is not None:
+            break
+    else:
+        log_fn("No red rows in three grid captures", GREEN)
         return None, False
 
-    # ── Step 4: Click red row ────────────────────────────────
+    found_red_row = True
     status_fn("SELECTING", AMBER)
-    log_fn("  ┌ Step 4/7 · Clicking red row...", BLUE)
-    main_rect = main_form.rectangle()
-    click_x   = grid_rect.left + (grid_rect.right - grid_rect.left) // 2
-    main_form.click_input(coords=(
-        click_x     - main_rect.left,
-        first_red_y - main_rect.top,
-    ))
+    coords = (img.width // 2, row)
+    click_x, first_red_y = win32gui.ClientToScreen(target_grid.handle, coords)
+    if (win32gui.GetClientRect(target_grid.handle)[2:] != img.size or
+            win32gui.WindowFromPoint((click_x, first_red_y)) != target_grid.handle):
+        raise RuntimeError("Error grid resized or covered before selection")
+    target_grid.click_input(coords=coords)
     time.sleep(0.5)
     log_fn(f"  └ ✓ Clicked at X={click_x}, Y={first_red_y}", GREEN)
 
@@ -580,8 +500,10 @@ def GetFirstRedErrorCode(main_form, phenomenon_value, sn,
         add_btn = main_form.child_window(title="Add", class_name="TBitBtn")
         if not add_btn.exists():
             log_fn("  └ ⚠ Add button not found — skipping", AMBER)
-            return code, found_red_row
+            raise RuntimeError("Add button unavailable")
 
+        codes = read_codes()
+        check_availability(codes)
         add_btn.click()
         log_fn("  │ ✓ Add clicked · waiting for Repair Window...", GREEN)
 
@@ -615,10 +537,10 @@ def GetFirstRedErrorCode(main_form, phenomenon_value, sn,
             log_fn("  │  └ ✗ Failure Code field not found", RED_ERR)
 
         # 7c Location Code
-        location_code = f"{sn}_{location}"
-        log_fn(f"  │ [7c] Location Code = '{location_code}'", BLUE)
         loc_edit = FocusLocationCode(rform)
-        if loc_edit:
+        if not loc_edit:
+            raise RuntimeError("Location Code field not found")
+        with choose_location(codes, preview=test_mode, workbook=WORKBOOK) as (location_code, uses):
             try:
                 loc_edit.set_edit_text(location_code)
                 log_fn("  │  └ ✓ Location Code set", GREEN)
@@ -630,50 +552,46 @@ def GetFirstRedErrorCode(main_form, phenomenon_value, sn,
                 time.sleep(0.1)
                 loc_edit.type_keys("^a^v")
                 log_fn("  │  └ ✓ Location Code set via clipboard", GREEN)
-        else:
-            log_fn("  │  └ ✗ Location Code field not found", RED_ERR)
+            if loc_edit.window_text().strip() != location_code:
+                raise RuntimeError("Location Code verification failed")
+        usage = "preview" if test_mode else f"use {uses}/2"
+        log_fn(f"  Location: {location_code} ({usage})", GREEN)
 
         # 7d Duty
         log_fn("  │ [7d] Filling Duty fields...", BLUE)
         FillDutyCombos(rform, duty_code, reason_code, handling, duty_department, log_fn)
 
-        # 7d OK
-        log_fn("  │ [7d] Clicking OK...", BLUE)
-        ClickOK(rform)
-        log_fn("  └ ✓ OK clicked · Repair Window closed", GREEN)
+        status_fn("CANCELLING TEST" if test_mode else "SUBMITTING", AMBER)
+        complete_repair(rform, main_form, log_fn, test_mode=test_mode)
 
-        # 7e Click Finish
-        ClickFinish(main_form, log_fn)
-        log_fn("  └ ✓ Finish clicked", GREEN)
 
     except Exception as e:
         print(f"[ERROR] {e}")
         log_fn(f"  └ ✗ Add/Repair error: {e}", RED_ERR)
+        raise
 
     return code, found_red_row
 
 # ============================================================
 #  MAIN PROCESS
 # ============================================================
-def RunRepairProcess(sn, log_fn, status_fn):
+def RunRepairProcess(sn, log_fn, status_fn, *, test_mode):
     '''
     Main process to run the repair workflow.
     
     '''
     try:
-        cfg = LoadConfig()
-        phenomenon_value = cfg.get("PHENOMENON_VALUE", "Appearance")
-        failure_code     = cfg.get("FAILURE_CODE",     "F173")
-        location         = cfg.get("LOCATION",         "C801")
-        duty_code        = cfg.get("DUTY_CODE",        "Process")
-        reason_code      = cfg.get("REASON_CODE",      "SOLDERING--SOLDERING")
-        handling         = cfg.get("HANDLING",         "Touchup")
-        duty_department  = cfg.get("DUTY_DEPARTMENT",  "ME")
+        cfg = read_config()
+        phenomenon_value = cfg["PHENOMENON_VALUE"]
+        failure_code     = cfg["FAILURE_CODE"]
+        duty_code        = cfg["DUTY_CODE"]
+        reason_code      = cfg["REASON_CODE"]
+        handling         = cfg["HANDLING"]
+        duty_department  = cfg["DUTY_DEPARTMENT"]
 
         log_fn(f"· Config loaded:", BLUE)
         log_fn(f"  Phenomenon : {phenomenon_value}", TEXT_SEC)
         log_fn(f"  Failure    : {failure_code}", TEXT_SEC)
-        log_fn(f"  Location   : {location}", TEXT_SEC)
         log_fn(f"  Duty Code  : {duty_code}", TEXT_SEC)
         log_fn(f"  Reason     : {reason_code}", TEXT_SEC)
         log_fn(f"  Handling   : {handling}", TEXT_SEC)
@@ -732,37 +650,55 @@ def RunRepairProcess(sn, log_fn, status_fn):
         status_fn("DETECTING", AMBER)
         log_fn("· Starting detection & repair flow...", BLUE)
         code, red_row_exists = GetFirstRedErrorCode(
-            repair_form, phenomenon_value, sn,
-            failure_code, location,
+            repair_form, phenomenon_value,
+            failure_code,
             duty_code, reason_code, handling, duty_department,
-            log_fn, status_fn
+            log_fn, status_fn, test_mode=test_mode
         )
 
         # ── Result ───────────────────────────────────────────
         log_fn("━" * 42, AMBER)
-        if red_row_exists:
-            if code:
-                log_fn(f"  RESULT · Error code found : {code}", RED_ERR)
-                status_fn("ERROR FOUND", RED_ERR)
-            else:
-                log_fn("  RESULT · Red row detected but code UNREADABLE", RED_ERR)
-                status_fn("READ ERROR", RED_ERR)
+        if not red_row_exists:
+            outcome, color = "NO DEFECT FOUND", GREEN
+            code = "None"
+        elif test_mode:
+            outcome, color = "TEST COMPLETE", BLUE
         else:
-            log_fn("  RESULT · No errors found · PASS ✓", GREEN)
-            status_fn("PASS", GREEN)
-        log_fn("━" * 42, AMBER)
-
+            status_fn("CHECKING RESULT", AMBER)
+            outcome, color = repair_outcome(repair_form, input_form)
+        log_fn(f"{sn}  /  {outcome}", color)
+        status_fn(outcome, color)
+        code = code or "Unreadable"
         return code
 
     except Exception as e:
         log_fn(f"✗ EXCEPTION : {e}", RED_ERR)
         status_fn("FAILED", RED_ERR)
-        return None
+        return False
 
 
 # ============================================================
 #  GUI
 # ============================================================
+def append_activity(message, path=BASE / "Active.log"):
+    """Append a complete UTF-8 event without truncating other stations' logs."""
+    timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+    station = win32api.GetComputerName()
+    user = win32api.GetUserName()
+    text = " ".join(str(message).splitlines())
+    record = f"{timestamp} [{station}] [{user}] {text}\r\n".encode("utf-8")
+    handle = win32file.CreateFile(
+        str(path), FILE_APPEND_DATA,
+        win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE,
+        None, win32con.OPEN_ALWAYS, win32con.FILE_ATTRIBUTE_NORMAL, None)
+    try:
+        _, written = win32file.WriteFile(handle, record)
+        if written != len(record):
+            raise OSError("Incomplete Active.log entry")
+    finally:
+        handle.Close()
+
+
 class RepairGUI:
     '''
     A simple GUI for the repair automation process. 
@@ -773,112 +709,131 @@ class RepairGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Repair Automation")
-        self.root.configure(bg=BG_DARK)
-        self.root.resizable(False, False)
-        self.root.geometry("620x760")
+        self.root.configure(bg=BG_PAGE)
+        self.root.minsize(630, 650)
+        self.root.geometry("680x760")
 
         self._build_fonts()
         self._build_ui()
+        self._log("Application started", TEXT_SEC)
         self._set_ready()
         self.sn_entry.focus_set()
 
     def _build_fonts(self):
-        self.f_title  = tkfont.Font(family="Consolas", size=13, weight="bold")
-        self.f_label  = tkfont.Font(family="Consolas", size=9)
-        self.f_entry  = tkfont.Font(family="Consolas", size=16, weight="bold")
-        self.f_status = tkfont.Font(family="Consolas", size=22, weight="bold")
-        self.f_log    = tkfont.Font(family="Consolas", size=9)
-        self.f_btn    = tkfont.Font(family="Consolas", size=10, weight="bold")
-        self.f_badge  = tkfont.Font(family="Consolas", size=8)
+        def face(size, family="Segoe UI"):
+            return tkfont.Font(family=family, size=-size)
+
+        self.f_title = face(21, "Segoe UI Semibold")
+        self.f_label = face(14)
+        self.f_entry = face(21, "Consolas")
+        self.f_status = face(28, "Segoe UI Semibold")
+        self.f_log = face(13, "Consolas")
+        self.f_btn = face(14, "Segoe UI Semibold")
+        self.f_badge = face(12, "Segoe UI Semibold")
+        self.f_value = face(17, "Consolas")
 
     def _build_ui(self):
-        # ── header ──────────────────────────────────────────
-        hdr = tk.Frame(self.root, bg=BG_DARK)
-        hdr.pack(fill="x", padx=20, pady=(20, 0))
-        tk.Label(hdr, text="⬡  REPAIR AUTOMATION", font=self.f_title,
-                 bg=BG_DARK, fg=AMBER).pack(side="left")
-        self.clock_lbl = tk.Label(hdr, text="", font=self.f_badge,
-                                  bg=BG_DARK, fg=TEXT_SEC)
-        self.clock_lbl.pack(side="right", pady=4)
+        def row(parent, top=0, inset=0):
+            frame = tk.Frame(parent, bg=parent["bg"])
+            frame.pack(fill="x", padx=inset, pady=(top, 0))
+            return frame
+
+        def label(parent, text, font, color=TEXT_PRI):
+            return tk.Label(parent, text=text, font=font, bg=parent["bg"],
+                            fg=color, bd=0, padx=0, pady=0, anchor="w")
+
+        def action(parent, text, command):
+            return tk.Button(parent, text=text, command=command, font=self.f_btn,
+                             bg=parent["bg"], fg=TEXT_SEC, activebackground=BORDER,
+                             activeforeground=TEXT_PRI, cursor="hand2", relief="flat",
+                             bd=0, padx=8, pady=4, disabledforeground=TEXT_MONO)
+
+        header = row(self.root, 18, 24)
+        mark = tk.Canvas(header, width=34, height=34, bg=BG_PAGE, highlightthickness=0)
+        mark.pack(side="left", padx=(0, 12))
+        mark.create_oval(2, 2, 32, 32, outline=BLUE, width=2)
+        mark.create_line(10, 17, 15, 22, 25, 11, fill=BLUE, width=3, capstyle="round")
+        label(header, "Repair Automation", self.f_title).pack(side="left")
+        self.clock_lbl = label(header, "", self.f_log, TEXT_SEC)
+        self.clock_lbl.pack(side="right")
         self._tick_clock()
 
-        tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x", padx=20, pady=(10, 0))
+        self.status_card = row(self.root, 18, 24)
+        self.status_card.config(bg=STATUS_BG[BLUE])
+        self.accent = tk.Frame(self.status_card, width=4, bg=BLUE)
+        self.accent.pack(side="left", fill="y")
+        self.status_inner = tk.Frame(self.status_card, bg=STATUS_BG[BLUE])
+        self.status_inner.pack(fill="x", padx=20, pady=15)
+        self.status_lbl = label(self.status_inner, "Ready", self.f_status, BLUE_HOVER)
+        self.status_lbl.pack(anchor="w")
+        self.hint = label(self.status_inner, "Scan a serial number to begin.", self.f_label)
+        self.hint.pack(anchor="w", pady=(3, 0))
 
-        # ── status badge ────────────────────────────────────
-        sf = tk.Frame(self.root, bg=BG_PANEL,
-                      highlightbackground=BORDER, highlightthickness=1)
-        sf.pack(fill="x", padx=20, pady=(16, 0))
-        inner = tk.Frame(sf, bg=BG_PANEL)
-        inner.pack(pady=18)
-        tk.Label(inner, text="STATUS", font=self.f_badge,
-                 bg=BG_PANEL, fg=TEXT_SEC).pack()
-        self.status_lbl = tk.Label(inner, text="READY", font=self.f_status,
-                                   bg=BG_PANEL, fg=GREEN)
-        self.status_lbl.pack()
+        details = row(self.root, 2, 24)
+        details.config(bg=BG_PANEL)
+        details.columnconfigure((0, 1), weight=1, uniform="fields")
 
-        # ── SN input ─────────────────────────────────────────
-        tk.Label(self.root, text="SERIAL NUMBER", font=self.f_badge,
-                 bg=BG_DARK, fg=TEXT_SEC, anchor="w").pack(
-                     fill="x", padx=20, pady=(16, 2))
-        ef = tk.Frame(self.root, bg=AMBER, padx=2, pady=2)
-        ef.pack(fill="x", padx=20)
-        self.sn_var   = tk.StringVar()
-        self.sn_entry = tk.Entry(
-            ef, textvariable=self.sn_var,
-            font=self.f_entry, bg=BG_INPUT, fg=TEXT_PRI,
-            insertbackground=AMBER, relief="flat", bd=0)
-        self.sn_entry.pack(fill="x", ipady=10, ipadx=12)
+        def detail(column, title):
+            group = tk.Frame(details, bg=BG_PANEL)
+            group.grid(row=0, column=column, sticky="ew", padx=20, pady=12)
+            label(group, title, self.f_badge, TEXT_SEC).pack(anchor="w")
+            value = label(group, "?", self.f_value)
+            value.pack(fill="x", pady=(4, 0))
+            return value
+
+        self.last_sn = detail(0, "SCANNED SERIAL")
+        self.result_lbl = detail(1, "DETECTED DEFECT")
+
+        modes = row(self.root, 20, 24)
+        self.test_mode = tk.BooleanVar(value=True)
+        self.mode_buttons = []
+        for value in (True, False):
+            button = tk.Radiobutton(
+                modes, variable=self.test_mode, value=value, indicatoron=False,
+                font=self.f_btn, command=self._style_mode, cursor="hand2",
+                relief="flat", offrelief="flat", bd=0, pady=9, width=1,
+                activebackground=BORDER, activeforeground=TEXT_PRI)
+            button.pack(side="left", expand=True, fill="x",
+                        padx=(0, 3) if value else (3, 0))
+            self.mode_buttons.append(button)
+
+        caption = row(self.root, 16, 24)
+        label(caption, "Serial number", self.f_btn).pack(side="left")
+        label(caption, "Press Enter to run", self.f_label, TEXT_SEC).pack(side="right")
+        scan = row(self.root, 7, 24)
+        self.run_btn = tk.Button(scan, font=self.f_btn, width=14,
+                                 bg=BLUE, fg=BG_PANEL, activebackground=BLUE_HOVER,
+                                 activeforeground=BG_PANEL, relief="flat", bd=0,
+                                 command=lambda: self._on_scan(None), cursor="hand2")
+        self.run_btn.pack(side="right", fill="y", padx=(10, 0))
+        field = tk.Frame(scan, bg=BG_INPUT, highlightthickness=1, highlightbackground=BLUE)
+        field.pack(fill="x")
+        self.sn_var = tk.StringVar()
+        self.sn_entry = tk.Entry(field, textvariable=self.sn_var, font=self.f_entry,
+                                 bg=BG_INPUT, fg=TEXT_PRI, disabledbackground=BG_INPUT,
+                                 disabledforeground=TEXT_SEC, insertbackground=BLUE,
+                                 relief="flat", bd=0)
+        self.sn_entry.pack(fill="x", padx=12, pady=11)
         self.sn_entry.bind("<Return>", self._on_scan)
-        self.sn_entry.bind("<FocusOut>", lambda e: self.sn_entry.focus_set())
-        tk.Label(self.root,
-                 text="Scan barcode or type SN then press Enter",
-                 font=self.f_badge, bg=BG_DARK, fg=TEXT_SEC).pack(
-                     anchor="w", padx=20, pady=(4, 0))
+        self._style_mode()
 
-        # ── result ───────────────────────────────────────────
-        rf = tk.Frame(self.root, bg=BG_DARK)
-        rf.pack(fill="x", padx=20, pady=(14, 0))
-        tk.Label(rf, text="ERROR CODE", font=self.f_badge,
-                 bg=BG_DARK, fg=TEXT_SEC).pack(anchor="w")
-        self.result_lbl = tk.Label(rf, text="—", font=self.f_entry,
-                                   bg=BG_DARK, fg=TEXT_SEC, anchor="w")
-        self.result_lbl.pack(anchor="w")
-
-        # ── buttons ──────────────────────────────────────────
-        br = tk.Frame(self.root, bg=BG_DARK)
-        br.pack(fill="x", padx=20, pady=(14, 0))
-        self.reset_btn = tk.Button(
-            br, text="↺  RESET", font=self.f_btn,
-            bg=BG_PANEL, fg=AMBER,
-            activebackground=AMBER_DIM, activeforeground=TEXT_PRI,
-            relief="flat", bd=0, cursor="hand2",
-            command=self._reset, padx=18, pady=8)
+        tools = row(self.root, 6, 16)
+        self.reset_btn = action(tools, "Reset screen", self._reset)
         self.reset_btn.pack(side="left")
-        self.run_btn = tk.Button(
-            br, text="▶  RUN", font=self.f_btn,
-            bg=AMBER, fg=BG_DARK,
-            activebackground=AMBER_DIM, activeforeground=TEXT_PRI,
-            relief="flat", bd=0, cursor="hand2",
-            command=lambda: self._on_scan(None), padx=18, pady=8)
-        self.run_btn.pack(side="right")
-
-        # ── log ──────────────────────────────────────────────
-        tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x", padx=20, pady=(16, 0))
-        lh = tk.Frame(self.root, bg=BG_DARK)
-        lh.pack(fill="x", padx=20, pady=(8, 0))
-        tk.Label(lh, text="PROCESS LOG", font=self.f_badge,
-                 bg=BG_DARK, fg=TEXT_SEC).pack(side="left")
-        tk.Button(lh, text="CLEAR", font=self.f_badge,
-                  bg=BG_DARK, fg=TEXT_SEC, relief="flat", bd=0,
-                  cursor="hand2", command=self._clear_log).pack(side="right")
+        self.locations_btn = action(tools, "Reset location usage", self._reset_locations)
+        self.locations_btn.pack(side="right")
+        tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x", padx=24, pady=(14, 0))
+        lh = row(self.root, 8, 24)
+        label(lh, "Activity log", self.f_btn).pack(side="left")
+        action(lh, "Clear view", self._clear_log).pack(side="right")
 
         lf = tk.Frame(self.root, bg=BG_PANEL,
                       highlightbackground=BORDER, highlightthickness=1)
-        lf.pack(fill="both", expand=True, padx=20, pady=(4, 20))
+        lf.pack(fill="both", expand=True, padx=24, pady=(6, 20))
         self.log_text = tk.Text(
             lf, font=self.f_log, bg=BG_PANEL, fg=TEXT_MONO,
-            insertbackground=AMBER, relief="flat", bd=0,
-            state="disabled", wrap="word", padx=10, pady=8)
+            insertbackground=BLUE, relief="flat", bd=0,
+            state="disabled", wrap="word", padx=14, pady=10, spacing3=3, width=1, height=3)
         self.log_text.pack(side="left", fill="both", expand=True)
         scroll = tk.Scrollbar(
             lf, command=self.log_text.yview,
@@ -888,13 +843,27 @@ class RepairGUI:
         self.log_text.config(yscrollcommand=scroll.set)
 
         # tags
-        self.log_text.tag_config("green",  foreground=GREEN)
-        self.log_text.tag_config("red",    foreground=RED_ERR)
-        self.log_text.tag_config("amber",  foreground=AMBER)
-        self.log_text.tag_config("blue",   foreground=BLUE)
+        self.log_text.tag_config("green",  foreground=STATUS_TEXT[GREEN])
+        self.log_text.tag_config("red",    foreground=STATUS_TEXT[RED_ERR])
+        self.log_text.tag_config("amber",  foreground=STATUS_TEXT[AMBER])
+        self.log_text.tag_config("blue",   foreground=STATUS_TEXT[BLUE])
         self.log_text.tag_config("dim",    foreground=TEXT_SEC)
         self.log_text.tag_config("white",  foreground=TEXT_PRI)
         self.log_text.tag_config("normal", foreground=TEXT_MONO)
+
+    def _style_mode(self):
+        testing = self.test_mode.get()
+        for button, value, name, color in zip(
+                self.mode_buttons, (True, False),
+                ("Test   /   Cancel without saving", "Real   /   Submit repair"),
+                (BLUE, AMBER)):
+            selected = testing == value
+            button.config(text=("?   " if selected else "?   ") + name,
+                          bg=BG_PANEL, selectcolor=STATUS_BG[color],
+                          highlightthickness=1, highlightbackground=color if selected else BORDER,
+                          fg=STATUS_TEXT[color] if selected else TEXT_SEC, disabledforeground=TEXT_SEC)
+        self.run_btn.config(text="Run test" if testing else "Run repair")
+        self.sn_entry.focus_set()
 
     def _tick_clock(self):
         self.clock_lbl.config(text=datetime.now().strftime("%Y-%m-%d  %H:%M:%S"))
@@ -903,16 +872,28 @@ class RepairGUI:
     def _set_ready(self):
         self.running = False
         self.sn_entry.config(state="normal")
-        self.run_btn.config(state="normal", bg=AMBER)
+        self.run_btn.config(state="normal", bg=BLUE)
         self.reset_btn.config(state="normal")
+        self.locations_btn.config(state="normal")
+        for button in self.mode_buttons:
+            button.config(state="normal")
 
     def _set_busy(self):
         self.running = True
         self.sn_entry.config(state="disabled")
-        self.run_btn.config(state="disabled", bg=BORDER)
+        self.run_btn.config(state="disabled", bg=BORDER, disabledforeground=TEXT_PRI)
         self.reset_btn.config(state="disabled")
+        self.locations_btn.config(state="disabled")
+        for button in self.mode_buttons:
+            button.config(state="disabled")
 
     def _log(self, message, color=None):
+        warning = None
+        try:
+            append_activity(message)
+        except (OSError, win32api.error) as exc:
+            warning = f"Active.log write failed: {exc}"
+
         def _write():
             ts  = datetime.now().strftime("%H:%M:%S")
             tag = {
@@ -925,6 +906,8 @@ class RepairGUI:
             self.log_text.config(state="normal")
             self.log_text.insert("end", f"[{ts}] ", "dim")
             self.log_text.insert("end", f"{message}\n", tag)
+            if warning:
+                self.log_text.insert("end", warning + "\n", "red")
             self.log_text.see("end")
             self.log_text.config(state="disabled")
         self.root.after(0, _write)
@@ -935,7 +918,24 @@ class RepairGUI:
         self.log_text.config(state="disabled")
 
     def _set_status(self, text, color=GREEN):
-        self.root.after(0, lambda: self.status_lbl.config(text=text, fg=color))
+        hints = {
+            "READY": "Scan a serial number to begin.",
+            "REPAIR SUBMITTED": "Back at serial entry. Ready for the next scan.",
+            "CHECK REPAIR-REV": "Finish clicked. Verify the record before scanning again.",
+            "NO DEFECT FOUND": "No red row detected. No repair submitted.",
+            "FAILED": "Check the log and Repair-Rev before retrying.",
+            "TEST COMPLETE": "Cancelled as planned. No repair submitted or location used.",
+        }
+        def update():
+            accent = color if text in hints else BLUE
+            tint = STATUS_BG.get(accent, BG_PANEL)
+            self.status_card.config(bg=tint)
+            self.status_inner.config(bg=tint)
+            self.status_lbl.config(text=text.capitalize().replace("repair-rev", "Repair-Rev"), fg=STATUS_TEXT[accent], bg=tint)
+            self.accent.config(bg=accent)
+            self.hint.config(bg=tint)
+            self.hint.config(text=hints.get(text, "Working in Repair-Rev. Please wait."))
+        self.root.after(0, update)
 
     def _set_result(self, text, color=TEXT_SEC):
         self.root.after(0, lambda: self.result_lbl.config(text=text, fg=color))
@@ -948,7 +948,10 @@ class RepairGUI:
             self._log("No serial number entered", RED_ERR)
             return
 
+        test_mode = self.test_mode.get()
+        self.last_sn.config(text=sn)
         self._set_busy()
+        self._log("TEST - Cancel" if test_mode else "REAL - OK + Finish", AMBER)
         self._set_status("RUNNING...", AMBER)
         self._set_result("—", TEXT_SEC)
 
@@ -957,11 +960,9 @@ class RepairGUI:
                 sn=sn,
                 log_fn=self._log,
                 status_fn=self._set_status,
+                test_mode=test_mode,
             )
-            if code:
-                self.root.after(0, lambda: self._set_result(code, RED_ERR))
-            else:
-                self.root.after(0, lambda: self._set_result("No error found", GREEN))
+            self._set_result(code or "-", TEXT_PRI)
             self.root.after(0, self._after_process)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -970,17 +971,51 @@ class RepairGUI:
         self.sn_var.set("")
         self._set_ready()
         self.sn_entry.focus_set()
-        self._log("Ready for next scan", AMBER)
+
+
+    def _reset_locations(self):
+        if self.running:
+            return
+        title = "Reset location usage"
+        self._log("Location reset requested", AMBER)
+        try:
+            if not reset_password.PASSWORD_FILE.is_file():
+                self._log("Location reset denied - no password configured", RED_ERR)
+                messagebox.showwarning(title, "Reset is locked. Ask your supervisor to set up "
+                                       "the reset password.", parent=self.root)
+                return
+            password = simpledialog.askstring(title, "Enter the reset password:",
+                                              show="*", parent=self.root)
+            if password is None:
+                self._log("Location reset cancelled", TEXT_SEC)
+                return
+            if not reset_password.verify(password):
+                self._log("Location reset denied - incorrect password", RED_ERR)
+                messagebox.showerror(title, "Incorrect password. No usage changed.", parent=self.root)
+                return
+            if not messagebox.askyesno(
+                    title, "Set every location to 0 (Unused) for everyone using this workbook?",
+                    default=messagebox.NO, parent=self.root):
+                self._log("Location reset cancelled at confirmation", TEXT_SEC)
+                return
+            codes = read_codes()
+            reset_locations(workbook=WORKBOOK)
+        except Exception as exc:
+            self._log(f"Location reset failed: {exc}", RED_ERR)
+            return
+        self._reset()
+        self._log(f"Location reset complete - {len(codes)} codes set to 0 (Unused)", GREEN)
 
     def _reset(self):
         if self.running:
             return
         self.sn_var.set("")
         self._clear_log()
-        self._set_status("READY", GREEN)
+        self.last_sn.config(text="-")
+        self._set_status("READY", BLUE)
         self._set_result("—", TEXT_SEC)
         self.sn_entry.focus_set()
-        self._log("System reset", AMBER)
+        self._log("Screen reset", TEXT_SEC)
 
 
 # ============================================================
@@ -988,5 +1023,26 @@ class RepairGUI:
 # ============================================================
 if __name__ == "__main__":
     root = tk.Tk()
-    app  = RepairGUI(root)
-    root.mainloop()
+    if "--setup-reset-password" in sys.argv:
+        root.withdraw()
+        title = "Set location reset password"
+        try:
+            if reset_password.PASSWORD_FILE.exists():
+                raise FileExistsError
+            password = simpledialog.askstring(title, "New password (at least 8 characters):",
+                                              show="*", parent=root)
+            if password is not None:
+                confirmation = simpledialog.askstring(title, "Confirm new password:",
+                                                      show="*", parent=root)
+                if confirmation is not None:
+                    reset_password.configure(password, confirmation)
+                    messagebox.showinfo(title, "Password saved. Location counts unchanged.", parent=root)
+        except FileExistsError:
+            messagebox.showwarning(title, "A reset password is already configured.", parent=root)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror(title, str(exc), parent=root)
+        finally:
+            root.destroy()
+    else:
+        app = RepairGUI(root)
+        root.mainloop()

@@ -1,3 +1,20 @@
+## Repair settings
+
+Open Location code.xlsx and edit the yellow cells B2:B7 on CONFIG.
+Keep the setting names in column A. Save before scanning the next serial number.
+The app reads all six settings on each scan and stops if a value is missing.
+config.json is no longer used. Keep locations on SUM.
+
+## Location rotation in repair_gui.py
+
+Keep Location code.xlsx beside the script or executable in a writable folder.
+The app randomly selects from column B of SUM and enters only the selected location code.
+REAL mode uses each location once in random order across all serial numbers.
+Only then does a second random round begin. After two rounds, use RESET LOCATIONS.
+Verified field entry consumes a use even if submission later fails.
+Keep Location code.xlsx when updating the app. RESET clears the screen only.
+RESET LOCATIONS restores two uses for every code after confirmation.
+
 # How to Use AutoRepairForm.exe
 
 ## Option 1: Use the Existing Program File
@@ -144,3 +161,45 @@ The program will start filling in the serial number information automatically.
 
 
 
+
+## Repair mode in repair_gui.py
+
+Each launch starts in TEST. It fills the live form, clicks Cancel and skips Finish.
+Test scans respect existing location limits without consuming uses.
+Select REAL before scanning to click OK and Finish and count location usage.
+The selection stays active until changed or the program closes.
+
+## Excel usage history
+
+SUM column C shows uses per location. Yellow means one use and red means two.
+Keep Excel closed during REAL scans and RESET LOCATIONS so the program can save.
+SUM column C is the only usage history. Column D shows Unused, Used once or Used twice.
+RESET LOCATIONS clears Excel counts and highlights.
+TEST scans leave both unchanged.
+
+## Location reset password
+
+Before sharing the application, run this once in the program folder.
+
+```powershell
+python repair_gui.py --setup-reset-password
+```
+
+For a rebuilt EXE use ` .\AutoRepairForm.exe --setup-reset-password`.
+Enter the password twice. Setup creates reset_password.key beside the program
+and refuses to overwrite an existing key. Keep it when upgrading.
+Computers running the same shared folder use the same password.
+Reset location usage requires the password and confirmation. Reset screen does not.
+A missing key disables reset. For a password change, a supervisor can move the key
+to a protected backup location and run setup again before resuming use.
+Restrict replacement and deletion of the key to supervisors using folder permissions.
+This prompt only protects the application button. Anyone able to edit the workbook
+can still change Uses directly. Older versions do not enforce the prompt.
+
+## Activity history
+
+Active.log is a UTF-8 text file beside the running program. Each entry includes
+the local timestamp and time zone, computer name and Windows username.
+Clear view and both resets preserve the file. Users sharing a program folder
+share the log. It includes serial numbers and repair details, so restrict access
+and archive it periodically. Write failures are shown in the activity panel.

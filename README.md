@@ -195,3 +195,11 @@ to a protected backup location and run setup again before resuming use.
 Restrict replacement and deletion of the key to supervisors using folder permissions.
 This prompt only protects the application button. Anyone able to edit the workbook
 can still change Uses directly. Older versions do not enforce the prompt.
+
+## Activity history
+
+Active.log is a UTF-8 text file beside the running program. Each entry includes
+the local timestamp and time zone, computer name and Windows username.
+Clear view and both resets preserve the file. Users sharing a program folder
+share the log. It includes serial numbers and repair details, so restrict access
+and archive it periodically. Write failures are shown in the activity panel.

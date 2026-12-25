@@ -15,6 +15,10 @@ SetDPIAware()
 import time
 import threading
 import win32gui
+import win32api
+import win32file
+import win32con
+from ntsecuritycon import FILE_APPEND_DATA
 from datetime import datetime
 from PIL import Image
 from contextlib import ExitStack
@@ -676,6 +680,25 @@ def RunRepairProcess(sn, log_fn, status_fn, *, test_mode):
 # ============================================================
 #  GUI
 # ============================================================
+def append_activity(message, path=BASE / "Active.log"):
+    """Append a complete UTF-8 event without truncating other stations' logs."""
+    timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+    station = win32api.GetComputerName()
+    user = win32api.GetUserName()
+    text = " ".join(str(message).splitlines())
+    record = f"{timestamp} [{station}] [{user}] {text}\r\n".encode("utf-8")
+    handle = win32file.CreateFile(
+        str(path), FILE_APPEND_DATA,
+        win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE,
+        None, win32con.OPEN_ALWAYS, win32con.FILE_ATTRIBUTE_NORMAL, None)
+    try:
+        _, written = win32file.WriteFile(handle, record)
+        if written != len(record):
+            raise OSError("Incomplete Active.log entry")
+    finally:
+        handle.Close()
+
+
 class RepairGUI:
     '''
     A simple GUI for the repair automation process. 
@@ -692,6 +715,7 @@ class RepairGUI:
 
         self._build_fonts()
         self._build_ui()
+        self._log("Application started", TEXT_SEC)
         self._set_ready()
         self.sn_entry.focus_set()
 
@@ -801,7 +825,7 @@ class RepairGUI:
         tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x", padx=24, pady=(14, 0))
         lh = row(self.root, 8, 24)
         label(lh, "Activity log", self.f_btn).pack(side="left")
-        action(lh, "Clear log", self._clear_log).pack(side="right")
+        action(lh, "Clear view", self._clear_log).pack(side="right")
 
         lf = tk.Frame(self.root, bg=BG_PANEL,
                       highlightbackground=BORDER, highlightthickness=1)
@@ -864,6 +888,12 @@ class RepairGUI:
             button.config(state="disabled")
 
     def _log(self, message, color=None):
+        warning = None
+        try:
+            append_activity(message)
+        except (OSError, win32api.error) as exc:
+            warning = f"Active.log write failed: {exc}"
+
         def _write():
             ts  = datetime.now().strftime("%H:%M:%S")
             tag = {
@@ -876,6 +906,8 @@ class RepairGUI:
             self.log_text.config(state="normal")
             self.log_text.insert("end", f"[{ts}] ", "dim")
             self.log_text.insert("end", f"{message}\n", tag)
+            if warning:
+                self.log_text.insert("end", warning + "\n", "red")
             self.log_text.see("end")
             self.log_text.config(state="disabled")
         self.root.after(0, _write)
@@ -945,21 +977,26 @@ class RepairGUI:
         if self.running:
             return
         title = "Reset location usage"
+        self._log("Location reset requested", AMBER)
         try:
             if not reset_password.PASSWORD_FILE.is_file():
+                self._log("Location reset denied - no password configured", RED_ERR)
                 messagebox.showwarning(title, "Reset is locked. Ask your supervisor to set up "
                                        "the reset password.", parent=self.root)
                 return
             password = simpledialog.askstring(title, "Enter the reset password:",
                                               show="*", parent=self.root)
             if password is None:
+                self._log("Location reset cancelled", TEXT_SEC)
                 return
             if not reset_password.verify(password):
+                self._log("Location reset denied - incorrect password", RED_ERR)
                 messagebox.showerror(title, "Incorrect password. No usage changed.", parent=self.root)
                 return
             if not messagebox.askyesno(
                     title, "Set every location to 0 (Unused) for everyone using this workbook?",
                     default=messagebox.NO, parent=self.root):
+                self._log("Location reset cancelled at confirmation", TEXT_SEC)
                 return
             codes = read_codes()
             reset_locations(workbook=WORKBOOK)
@@ -967,7 +1004,7 @@ class RepairGUI:
             self._log(f"Location reset failed: {exc}", RED_ERR)
             return
         self._reset()
-        self._log(f"Locations reset: {len(codes)} codes available, 2 uses each", GREEN)
+        self._log(f"Location reset complete - {len(codes)} codes set to 0 (Unused)", GREEN)
 
     def _reset(self):
         if self.running:
@@ -978,7 +1015,7 @@ class RepairGUI:
         self._set_status("READY", BLUE)
         self._set_result("—", TEXT_SEC)
         self.sn_entry.focus_set()
-        self._log("System reset", AMBER)
+        self._log("Screen reset", TEXT_SEC)
 
 
 # ============================================================

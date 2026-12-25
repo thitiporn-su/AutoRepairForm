@@ -23,6 +23,8 @@ import win32con
 from datetime import datetime
 from PIL import Image
 import tkinter as tk
+from tkinter import messagebox
+from location_pool import check_availability, choose_location, read_codes, reset_locations
 from tkinter import font as tkfont
 from pywinauto import Application, Desktop
 
@@ -43,7 +45,6 @@ def LoadConfig():
         default = {
             "PHENOMENON_VALUE": "Appearance",
             "FAILURE_CODE":     "F173",
-            "LOCATION":         "C801",
             "DUTY_CODE":        "Process",
             "REASON_CODE":      "SOLDERING--SOLDERING",
             "HANDLING":         "Touchup",
@@ -484,8 +485,8 @@ def ClickFinish(main_form, log_fn):
 # ============================================================
 #  CORE
 # ============================================================
-def GetFirstRedErrorCode(main_form, phenomenon_value, sn,
-                         failure_code, location,
+def GetFirstRedErrorCode(main_form, phenomenon_value,
+                         failure_code,
                          duty_code, reason_code, handling, duty_department,
                          log_fn, status_fn):
     '''
@@ -582,6 +583,8 @@ def GetFirstRedErrorCode(main_form, phenomenon_value, sn,
             log_fn("  └ ⚠ Add button not found — skipping", AMBER)
             return code, found_red_row
 
+        codes = read_codes()
+        check_availability(codes)
         add_btn.click()
         log_fn("  │ ✓ Add clicked · waiting for Repair Window...", GREEN)
 
@@ -615,10 +618,10 @@ def GetFirstRedErrorCode(main_form, phenomenon_value, sn,
             log_fn("  │  └ ✗ Failure Code field not found", RED_ERR)
 
         # 7c Location Code
-        location_code = f"{sn}_{location}"
-        log_fn(f"  │ [7c] Location Code = '{location_code}'", BLUE)
         loc_edit = FocusLocationCode(rform)
-        if loc_edit:
+        if not loc_edit:
+            raise RuntimeError("Location Code field not found")
+        with choose_location(codes) as (location_code, uses):
             try:
                 loc_edit.set_edit_text(location_code)
                 log_fn("  │  └ ✓ Location Code set", GREEN)
@@ -630,8 +633,9 @@ def GetFirstRedErrorCode(main_form, phenomenon_value, sn,
                 time.sleep(0.1)
                 loc_edit.type_keys("^a^v")
                 log_fn("  │  └ ✓ Location Code set via clipboard", GREEN)
-        else:
-            log_fn("  │  └ ✗ Location Code field not found", RED_ERR)
+            if loc_edit.window_text().strip() != location_code:
+                raise RuntimeError("Location Code verification failed")
+        log_fn(f"  Location: {location_code} (use {uses}/2)", GREEN)
 
         # 7d Duty
         log_fn("  │ [7d] Filling Duty fields...", BLUE)
@@ -649,6 +653,7 @@ def GetFirstRedErrorCode(main_form, phenomenon_value, sn,
     except Exception as e:
         print(f"[ERROR] {e}")
         log_fn(f"  └ ✗ Add/Repair error: {e}", RED_ERR)
+        raise
 
     return code, found_red_row
 
@@ -664,7 +669,6 @@ def RunRepairProcess(sn, log_fn, status_fn):
         cfg = LoadConfig()
         phenomenon_value = cfg.get("PHENOMENON_VALUE", "Appearance")
         failure_code     = cfg.get("FAILURE_CODE",     "F173")
-        location         = cfg.get("LOCATION",         "C801")
         duty_code        = cfg.get("DUTY_CODE",        "Process")
         reason_code      = cfg.get("REASON_CODE",      "SOLDERING--SOLDERING")
         handling         = cfg.get("HANDLING",         "Touchup")
@@ -673,7 +677,6 @@ def RunRepairProcess(sn, log_fn, status_fn):
         log_fn(f"· Config loaded:", BLUE)
         log_fn(f"  Phenomenon : {phenomenon_value}", TEXT_SEC)
         log_fn(f"  Failure    : {failure_code}", TEXT_SEC)
-        log_fn(f"  Location   : {location}", TEXT_SEC)
         log_fn(f"  Duty Code  : {duty_code}", TEXT_SEC)
         log_fn(f"  Reason     : {reason_code}", TEXT_SEC)
         log_fn(f"  Handling   : {handling}", TEXT_SEC)
@@ -732,8 +735,8 @@ def RunRepairProcess(sn, log_fn, status_fn):
         status_fn("DETECTING", AMBER)
         log_fn("· Starting detection & repair flow...", BLUE)
         code, red_row_exists = GetFirstRedErrorCode(
-            repair_form, phenomenon_value, sn,
-            failure_code, location,
+            repair_form, phenomenon_value,
+            failure_code,
             duty_code, reason_code, handling, duty_department,
             log_fn, status_fn
         )
@@ -757,7 +760,7 @@ def RunRepairProcess(sn, log_fn, status_fn):
     except Exception as e:
         log_fn(f"✗ EXCEPTION : {e}", RED_ERR)
         status_fn("FAILED", RED_ERR)
-        return None
+        return False
 
 
 # ============================================================
@@ -854,6 +857,11 @@ class RepairGUI:
             relief="flat", bd=0, cursor="hand2",
             command=self._reset, padx=18, pady=8)
         self.reset_btn.pack(side="left")
+        self.locations_btn = tk.Button(
+            br, text="RESET LOCATIONS", font=self.f_btn,
+            bg=BG_PANEL, fg=AMBER, relief="flat", bd=0, cursor="hand2",
+            command=self._reset_locations, padx=12, pady=8)
+        self.locations_btn.pack(side="left", padx=12)
         self.run_btn = tk.Button(
             br, text="▶  RUN", font=self.f_btn,
             bg=AMBER, fg=BG_DARK,
@@ -905,12 +913,14 @@ class RepairGUI:
         self.sn_entry.config(state="normal")
         self.run_btn.config(state="normal", bg=AMBER)
         self.reset_btn.config(state="normal")
+        self.locations_btn.config(state="normal")
 
     def _set_busy(self):
         self.running = True
         self.sn_entry.config(state="disabled")
         self.run_btn.config(state="disabled", bg=BORDER)
         self.reset_btn.config(state="disabled")
+        self.locations_btn.config(state="disabled")
 
     def _log(self, message, color=None):
         def _write():
@@ -958,7 +968,9 @@ class RepairGUI:
                 log_fn=self._log,
                 status_fn=self._set_status,
             )
-            if code:
+            if code is False:
+                self.root.after(0, lambda: self._set_result("Failed - check log", RED_ERR))
+            elif code:
                 self.root.after(0, lambda: self._set_result(code, RED_ERR))
             else:
                 self.root.after(0, lambda: self._set_result("No error found", GREEN))
@@ -971,6 +983,20 @@ class RepairGUI:
         self._set_ready()
         self.sn_entry.focus_set()
         self._log("Ready for next scan", AMBER)
+
+    def _reset_locations(self):
+        if self.running or not messagebox.askyesno(
+                "Reset locations", "Allow every location to be used twice again?",
+                parent=self.root):
+            return
+        try:
+            codes = read_codes()
+            reset_locations()
+        except Exception as exc:
+            self._log(f"Location reset failed: {exc}", RED_ERR)
+            return
+        self._reset()
+        self._log(f"Locations reset: {len(codes)} codes available, 2 uses each", GREEN)
 
     def _reset(self):
         if self.running:

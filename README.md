@@ -1,3 +1,12 @@
+## Location rotation in repair_gui.py
+
+Keep Location code AC-198 B.xlsx beside the script or executable in a writable folder.
+The app randomly selects from column B of SUM and enters only the selected location code.
+Each location has two uses across all serial numbers in this folder.
+Verified field entry consumes a use even if submission later fails.
+Keep location_usage.sqlite3 when updating the app. RESET clears the screen only.
+RESET LOCATIONS restores two uses for every code after confirmation.
+
 # How to Use AutoRepairForm.exe
 
 ## Option 1: Use the Existing Program File

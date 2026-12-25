@@ -38,9 +38,41 @@ class ModeTests(unittest.TestCase):
         from pathlib import Path
         from location_pool import choose_location, check_availability
         with TemporaryDirectory() as folder:
-            db = Path(folder) / "usage.db"
+            path = Path(folder) / "usage.xlsx"
+            from openpyxl import Workbook
+            book = Workbook()
+            book.active.title = "SUM"
+            book.active.append(["No.", "Location code"])
+            book.active.append([1, "R41"])
+            book.save(path)
             for preview, expected in [(False, 1), (True, 2), (True, 2), (False, 2)]:
-                with choose_location(["R41"], db, preview=preview) as (_, uses):
+                with choose_location(["R41"], path, preview=preview) as (_, uses):
                     self.assertEqual(uses, expected)
             with self.assertRaisesRegex(RuntimeError, "exhausted"):
-                check_availability(["R41"], db)
+                check_availability(["R41"], path)
+
+
+class OutcomeTests(unittest.TestCase):
+    def test_return_to_entry(self):
+        from repair_gui import repair_outcome, GREEN, AMBER
+        main, entry = Mock(), Mock()
+        self.assertEqual(repair_outcome(main, entry), ("REPAIR SUBMITTED", GREEN))
+        entry.child_window.return_value.wait.side_effect = TimeoutError
+        self.assertEqual(repair_outcome(main, entry), ("CHECK REPAIR-REV", AMBER))
+
+    def test_missing_finish(self):
+        from repair_gui import ClickFinish
+        main = Mock()
+        main.descendants.return_value = []
+        with self.assertRaises(RuntimeError):
+            ClickFinish(main, Mock())
+
+    def test_station_is_not_defect(self):
+        from repair_gui import FindErrorCodeEdit
+        main = Mock()
+        fields = [Mock(), Mock()]
+        for field, value in zip(fields, ["TOUCH_UP", "F560"]):
+            field.class_name.return_value = "TDBEdit"
+            field.texts.return_value = [value]
+        main.descendants.return_value = fields
+        self.assertIs(FindErrorCodeEdit(main), fields[1])

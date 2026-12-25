@@ -7,3 +7,4 @@
 /__pycache__
 
 location_usage.sqlite3*
+/build/AutoRepairForm

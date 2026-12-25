@@ -12,7 +12,7 @@ The app randomly selects from column B of SUM and enters only the selected locat
 REAL mode uses each location once in random order across all serial numbers.
 Only then does a second random round begin. After two rounds, use RESET LOCATIONS.
 Verified field entry consumes a use even if submission later fails.
-Keep location_usage.sqlite3 when updating the app. RESET clears the screen only.
+Keep Location code.xlsx when updating the app. RESET clears the screen only.
 RESET LOCATIONS restores two uses for every code after confirmation.
 
 # How to Use AutoRepairForm.exe
@@ -168,3 +168,11 @@ Each launch starts in TEST. It fills the live form, clicks Cancel and skips Fini
 Test scans respect existing location limits without consuming uses.
 Select REAL before scanning to click OK and Finish and count location usage.
 The selection stays active until changed or the program closes.
+
+## Excel usage history
+
+SUM column C shows uses per location. Yellow means one use and red means two.
+Keep Excel closed during REAL scans and RESET LOCATIONS so the program can save.
+SUM column C is the only usage history. Column D shows Unused, Used once or Used twice.
+RESET LOCATIONS clears Excel counts and highlights.
+TEST scans leave both unchanged.

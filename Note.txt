@@ -1,0 +1,6 @@
+How to rebuild after changing Python code
+1. Install dependencies:
+python -m pip install -r requirements.txt
+python -m pip install pyinstaller
+2. Build into a new distribution folder:
+python -m PyInstaller --onedir --windowed --name AutoRepairForm --distpath dist repair_gui.py

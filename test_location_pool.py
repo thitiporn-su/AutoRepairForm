@@ -10,10 +10,18 @@ class RotationTests(unittest.TestCase):
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.db = Path(folder.name) / "usage.db"
+        self.path = Path(folder.name) / "usage.xlsx"
+
+        from openpyxl import Workbook
+        book = Workbook()
+        book.active.title = "SUM"
+        book.active.append(["No.", "Location code"])
+        for i, code in enumerate("ABC"):
+            book.active.append([i, code])
+        book.save(self.path)
 
     def pick(self, codes):
-        with choose_location(codes, self.db) as result:
+        with choose_location(codes, self.path) as result:
             return result
 
     @patch("location_pool.random.choice", side_effect=lambda pool: pool[0])
@@ -24,7 +32,7 @@ class RotationTests(unittest.TestCase):
                                   [(code, use) for code in codes])
         with self.assertRaisesRegex(RuntimeError, "exhausted"):
             self.pick(codes)
-        reset_locations(self.db)
+        reset_locations(self.path)
         self.assertEqual(self.pick(codes)[1], 1)
 
     def test_existing_mixed_history(self):

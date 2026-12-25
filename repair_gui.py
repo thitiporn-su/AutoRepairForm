@@ -19,7 +19,9 @@ from datetime import datetime
 from PIL import Image
 from contextlib import ExitStack
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, simpledialog
+import sys
+import reset_password
 from location_pool import BASE, WORKBOOK, check_availability, choose_location, read_config, read_codes, reset_locations
 from tkinter import font as tkfont
 from pywinauto import Application, Desktop
@@ -940,11 +942,25 @@ class RepairGUI:
 
 
     def _reset_locations(self):
-        if self.running or not messagebox.askyesno(
-                "Reset locations", "Allow every location to be used twice again?",
-                parent=self.root):
+        if self.running:
             return
+        title = "Reset location usage"
         try:
+            if not reset_password.PASSWORD_FILE.is_file():
+                messagebox.showwarning(title, "Reset is locked. Ask your supervisor to set up "
+                                       "the reset password.", parent=self.root)
+                return
+            password = simpledialog.askstring(title, "Enter the reset password:",
+                                              show="*", parent=self.root)
+            if password is None:
+                return
+            if not reset_password.verify(password):
+                messagebox.showerror(title, "Incorrect password. No usage changed.", parent=self.root)
+                return
+            if not messagebox.askyesno(
+                    title, "Set every location to 0 (Unused) for everyone using this workbook?",
+                    default=messagebox.NO, parent=self.root):
+                return
             codes = read_codes()
             reset_locations(workbook=WORKBOOK)
         except Exception as exc:
@@ -970,5 +986,26 @@ class RepairGUI:
 # ============================================================
 if __name__ == "__main__":
     root = tk.Tk()
-    app  = RepairGUI(root)
-    root.mainloop()
+    if "--setup-reset-password" in sys.argv:
+        root.withdraw()
+        title = "Set location reset password"
+        try:
+            if reset_password.PASSWORD_FILE.exists():
+                raise FileExistsError
+            password = simpledialog.askstring(title, "New password (at least 8 characters):",
+                                              show="*", parent=root)
+            if password is not None:
+                confirmation = simpledialog.askstring(title, "Confirm new password:",
+                                                      show="*", parent=root)
+                if confirmation is not None:
+                    reset_password.configure(password, confirmation)
+                    messagebox.showinfo(title, "Password saved. Location counts unchanged.", parent=root)
+        except FileExistsError:
+            messagebox.showwarning(title, "A reset password is already configured.", parent=root)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror(title, str(exc), parent=root)
+        finally:
+            root.destroy()
+    else:
+        app = RepairGUI(root)
+        root.mainloop()

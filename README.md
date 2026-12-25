@@ -176,3 +176,22 @@ Keep Excel closed during REAL scans and RESET LOCATIONS so the program can save.
 SUM column C is the only usage history. Column D shows Unused, Used once or Used twice.
 RESET LOCATIONS clears Excel counts and highlights.
 TEST scans leave both unchanged.
+
+## Location reset password
+
+Before sharing the application, run this once in the program folder.
+
+```powershell
+python repair_gui.py --setup-reset-password
+```
+
+For a rebuilt EXE use ` .\AutoRepairForm.exe --setup-reset-password`.
+Enter the password twice. Setup creates reset_password.key beside the program
+and refuses to overwrite an existing key. Keep it when upgrading.
+Computers running the same shared folder use the same password.
+Reset location usage requires the password and confirmation. Reset screen does not.
+A missing key disables reset. For a password change, a supervisor can move the key
+to a protected backup location and run setup again before resuming use.
+Restrict replacement and deletion of the key to supervisors using folder permissions.
+This prompt only protects the application button. Anyone able to edit the workbook
+can still change Uses directly. Older versions do not enforce the prompt.

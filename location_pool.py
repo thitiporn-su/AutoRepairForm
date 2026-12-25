@@ -68,3 +68,25 @@ def choose_location(codes, path=DATABASE, *, preview=False):
 def reset_locations(path=DATABASE):
     with transaction(path) as db:
         db.execute("DELETE FROM usage")
+
+
+def read_config(path=WORKBOOK):
+    required = ("PHENOMENON_VALUE", "FAILURE_CODE", "DUTY_CODE",
+                "REASON_CODE", "HANDLING", "DUTY_DEPARTMENT")
+    settings = {}
+    with closing(load_workbook(path, read_only=True)) as book:
+        if "CONFIG" not in book:
+            raise ValueError(f"Missing CONFIG sheet in {path}")
+        for key, value in book["CONFIG"].iter_rows(min_row=2, max_col=2):
+            name = str(key.value or "").strip().upper()
+            if not name and value.value is None:
+                continue
+            if name not in required or name in settings:
+                raise ValueError(f"Unknown or duplicate CONFIG setting: {name}")
+            if value.data_type in ("e", "f") or value.value is None or not str(value.value).strip():
+                raise ValueError(f"Enter a plain value for CONFIG setting {name}")
+            settings[name] = str(value.value).strip()
+    missing = [key for key in required if key not in settings]
+    if missing:
+        raise ValueError("Missing CONFIG settings: " + ", ".join(missing))
+    return settings

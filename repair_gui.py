@@ -1,7 +1,4 @@
 import ctypes
-import sys
-import json
-import os
 import traceback
 
 def SetDPIAware():
@@ -23,38 +20,9 @@ from PIL import Image
 from contextlib import ExitStack
 import tkinter as tk
 from tkinter import messagebox
-from location_pool import BASE, check_availability, choose_location, read_codes, reset_locations
+from location_pool import BASE, check_availability, choose_location, read_config, read_codes, reset_locations
 from tkinter import font as tkfont
 from pywinauto import Application, Desktop
-
-# ============================================================
-#  CONFIG
-# ============================================================
-CONFIG_FILE = os.path.join(os.path.dirname(__file__), "config.json")
-
-def LoadConfig():
-    if getattr(sys, "frozen", False):
-        base_dir = os.path.dirname(sys.executable)
-    else:
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-
-    config_path = os.path.join(base_dir, "config.json")
-
-    if not os.path.exists(config_path):
-        default = {
-            "PHENOMENON_VALUE": "Appearance",
-            "FAILURE_CODE":     "F173",
-            "DUTY_CODE":        "Process",
-            "REASON_CODE":      "SOLDERING--SOLDERING",
-            "HANDLING":         "Touchup",
-            "DUTY_DEPARTMENT":  "ME"
-        }
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(default, f, indent=4, ensure_ascii=False)
-        return default
-
-    with open(config_path, "r", encoding="utf-8") as f:
-        return json.load(f)
 
 # ============================================================
 #  COLOR PALETTE
@@ -654,13 +622,13 @@ def RunRepairProcess(sn, log_fn, status_fn, *, test_mode):
     
     '''
     try:
-        cfg = LoadConfig()
-        phenomenon_value = cfg.get("PHENOMENON_VALUE", "Appearance")
-        failure_code     = cfg.get("FAILURE_CODE",     "F173")
-        duty_code        = cfg.get("DUTY_CODE",        "Process")
-        reason_code      = cfg.get("REASON_CODE",      "SOLDERING--SOLDERING")
-        handling         = cfg.get("HANDLING",         "Touchup")
-        duty_department  = cfg.get("DUTY_DEPARTMENT",  "ME")
+        cfg = read_config()
+        phenomenon_value = cfg["PHENOMENON_VALUE"]
+        failure_code     = cfg["FAILURE_CODE"]
+        duty_code        = cfg["DUTY_CODE"]
+        reason_code      = cfg["REASON_CODE"]
+        handling         = cfg["HANDLING"]
+        duty_department  = cfg["DUTY_DEPARTMENT"]
 
         log_fn(f"· Config loaded:", BLUE)
         log_fn(f"  Phenomenon : {phenomenon_value}", TEXT_SEC)

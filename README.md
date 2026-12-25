@@ -1,3 +1,10 @@
+## Repair settings
+
+Open Location code.xlsx and edit the yellow cells B2:B7 on CONFIG.
+Keep the setting names in column A. Save before scanning the next serial number.
+The app reads all six settings on each scan and stops if a value is missing.
+config.json is no longer used. Keep locations on SUM.
+
 ## Location rotation in repair_gui.py
 
 Keep Location code.xlsx beside the script or executable in a writable folder.

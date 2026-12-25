@@ -4,3 +4,6 @@ python -m pip install -r requirements.txt
 python -m pip install pyinstaller
 2. Build into a new distribution folder:
 python -m PyInstaller --onedir --windowed --name AutoRepairForm --distpath dist repair_gui.py
+3. Set password
+Open terminal
+.\AutoRepairForm.exe --setup-reset-password

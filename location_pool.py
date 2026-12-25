@@ -8,7 +8,7 @@ import sys
 from openpyxl import load_workbook
 
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-WORKBOOK = BASE / "Location code AC-198 B.xlsx"
+WORKBOOK = BASE / "Location code.xlsx"
 DATABASE = BASE / "location_usage.sqlite3"
 
 
@@ -38,7 +38,10 @@ def transaction(path):
 
 def _available(db, codes):
     counts = dict(db.execute("SELECT code, uses FROM usage"))
-    available = [c for c in codes if counts.get(c.casefold(), 0) < 2]
+    # Finish the first random round before allowing any second use.
+    available = [c for c in codes if c.casefold() not in counts]
+    if not available:
+        available = [c for c in codes if counts.get(c.casefold()) == 1]
     if not available:
         raise RuntimeError("Locations exhausted. Click RESET LOCATIONS to reuse them.")
     return counts, available
@@ -50,14 +53,15 @@ def check_availability(codes, path=DATABASE):
 
 
 @contextmanager
-def choose_location(codes, path=DATABASE):
+def choose_location(codes, path=DATABASE, *, preview=False):
     # Serialize selection and field entry across instances. Roll back failed entry.
     with transaction(path) as db:
         counts, available = _available(db, codes)
         code = random.choice(available)
         key = code.casefold()
         uses = counts.get(key, 0) + 1
-        db.execute("INSERT OR REPLACE INTO usage VALUES (?, ?)", (key, uses))
+        if not preview:
+            db.execute("INSERT OR REPLACE INTO usage VALUES (?, ?)", (key, uses))
         yield code, uses
 
 

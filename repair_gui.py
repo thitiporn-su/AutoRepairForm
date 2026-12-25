@@ -18,13 +18,12 @@ SetDPIAware()
 import time
 import threading
 import win32gui
-import win32ui
-import win32con
 from datetime import datetime
 from PIL import Image
+from contextlib import ExitStack
 import tkinter as tk
 from tkinter import messagebox
-from location_pool import check_availability, choose_location, read_codes, reset_locations
+from location_pool import BASE, check_availability, choose_location, read_codes, reset_locations
 from tkinter import font as tkfont
 from pywinauto import Application, Desktop
 
@@ -95,54 +94,59 @@ def GetDPI():
 #  GRAB WINDOW
 # ============================================================
 
-def GrabWindow(hwnd, rect=None):
-    '''
-    Capture image relative to window and DPI scaling needs to be 100%
+def capture_grid(main_form, grid):
+    """Render only the child grid client area, independent of desktop offsets."""
+    hwnd = grid.handle
+    if not win32gui.IsChild(main_form.handle, hwnd) or not win32gui.IsWindowVisible(hwnd):
+        raise RuntimeError("Error grid is not visible inside the selected Repair-Rev window")
+    _, _, width, height = win32gui.GetClientRect(hwnd)
+    if width < 60 or height < 40:
+        raise RuntimeError("Error grid too small to capture")
 
-    '''
-    # absolute window rect
-    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-    win_w = right  - left
-    win_h = bottom - top
+    with ExitStack() as cleanup:
+        dc = win32gui.GetDC(hwnd)
+        cleanup.callback(win32gui.ReleaseDC, hwnd, dc)
+        bitmap = win32gui.CreateCompatibleBitmap(dc, width, height)
+        cleanup.callback(win32gui.DeleteObject, bitmap)
+        target = win32gui.CreateCompatibleDC(dc)
+        cleanup.callback(win32gui.DeleteDC, target)
+        old = win32gui.SelectObject(target, bitmap)
+        cleanup.callback(win32gui.SelectObject, target, old)
+        # PW_CLIENTONLY excludes the grid border and scrollbars.
+        if not ctypes.windll.user32.PrintWindow(
+                ctypes.c_void_p(hwnd), ctypes.c_void_p(target), 1):
+            raise RuntimeError("Repair-Rev could not render the error grid")
+        data = ctypes.create_string_buffer(width * height * 4)
+        size = ctypes.windll.gdi32.GetBitmapBits(ctypes.c_void_p(int(bitmap)), len(data), data)
+        if size != len(data):
+            raise RuntimeError("Incomplete grid image. Check display color depth.")
+        return Image.frombytes("RGB", (width, height), data.raw, "raw", "BGRX", 0, 1)
 
-    hwnd_dc = win32gui.GetWindowDC(hwnd)
-    mfc_dc  = win32ui.CreateDCFromHandle(hwnd_dc)
-    save_dc = mfc_dc.CreateCompatibleDC()
 
-    bmp = win32ui.CreateBitmap()
-    bmp.CreateCompatibleBitmap(mfc_dc, win_w, win_h)
-    save_dc.SelectObject(bmp)
-    ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
+def first_red_row(img):
+    width, height = img.size
+    if width < 60 or height < 40:
+        raise ValueError("Error grid too small")
+    # The Error Code header contains dark text on a light background.
+    header = img.crop((width * 3 // 10, 3, width * 65 // 100, 21)).convert("L")
+    low, high = header.getextrema()
+    if low > 150 or high < 180:
+        raise ValueError("Missing grid header or invalid capture. Check debug_grid.png")
+    pixels = img.load()
+    start = None
+    for y in range(height):
+        if sum(is_red_bg(*pixels[x, y]) for x in range(width)) > width * 0.05:
+            if start is None:
+                start = y
+        elif start is not None:
+            if y - start >= 3:
+                return (start + y - 1) // 2
+            start = None
+    if start is not None and height - start >= 3:
+        return (start + height - 1) // 2
+    return None
 
-    bmp_info = bmp.GetInfo()
-    bmp_bits = bmp.GetBitmapBits(True)
-    img = Image.frombuffer(
-        "RGB",
-        (bmp_info["bmWidth"], bmp_info["bmHeight"]),
-        bmp_bits, "raw", "BGRX", 0, 1
-    )
 
-    win32gui.DeleteObject(bmp.GetHandle())
-    save_dc.DeleteDC()
-    mfc_dc.DeleteDC()
-    win32gui.ReleaseDC(hwnd, hwnd_dc)
-
-    if rect is not None:
-        # relative to window
-        crop_l = max(rect.left  - left, 0)
-        crop_t = max(rect.top   - top,  0)
-        crop_r = min(rect.right - left, win_w)
-        crop_b = min(rect.bottom- top,  win_h)
-        img = img.crop((crop_l, crop_t, crop_r, crop_b))
-        print(f"[DEBUG] Crop rel=({crop_l},{crop_t},{crop_r},{crop_b}) "
-              f"size={img.width}x{img.height}px")
-
-    img.save("debug_grid.png")
-    return img
-
-# ============================================================
-#  COLOR HELPER
-# ============================================================
 def is_red_bg(r, g, b):
     '''
     Dynamic red detection
@@ -212,7 +216,7 @@ def FindErrorCodeDBGrid(main_form):
     all_grids = []
     for child in main_form.descendants():
         try:
-            if child.class_name() == "TDBGrid":
+            if child.class_name() == "TDBGrid" and child.is_visible():
                 all_grids.append(child)
         except Exception:
             pass
@@ -248,6 +252,12 @@ def FindErrorCodeEdit(main_form):
                 all_edits.append(child)
         except Exception:
             pass
+
+    # Prefer Repair-Rev's zero-padded error code over NG count or station.
+    for edit in all_edits:
+        value = edit.texts()[0].strip()
+        if len(value) == 12 and value.isdigit() and value.startswith("0"):
+            return edit
 
     for edit in all_edits:
         try:
@@ -421,6 +431,18 @@ def FillDutyCombos(form, duty_code, reason_code, handling, duty_department, log_
             except Exception as e:
                 log_fn(f"  │  └ ✗ Failed: {e}", RED_ERR)
 
+def complete_repair(form, main_form, log_fn, *, test_mode):
+    if test_mode:
+        cancel = form.child_window(title_re=r"(?i)^&?Cancel$")
+        cancel.wait("visible enabled", timeout=3)
+        cancel.click()
+        form.wait_not("visible", timeout=5)
+        log_fn("TEST: Cancel clicked. Finish skipped. Location usage unchanged.", BLUE)
+        return
+    ClickOK(form)
+    ClickFinish(main_form, log_fn)
+
+
 def ClickOK(form):
     '''
     Click the OK button on the form.
@@ -488,7 +510,7 @@ def ClickFinish(main_form, log_fn):
 def GetFirstRedErrorCode(main_form, phenomenon_value,
                          failure_code,
                          duty_code, reason_code, handling, duty_department,
-                         log_fn, status_fn):
+                         log_fn, status_fn, *, test_mode):
     '''
     UI flow to detect red row, click it, read error code, open Repair Window, fill details, and submit.
     
@@ -503,60 +525,30 @@ def GetFirstRedErrorCode(main_form, phenomenon_value,
     target_grid = FindErrorCodeDBGrid(main_form)
     if not target_grid:
         log_fn("  └ ✗ Error Code Grid not found", RED_ERR)
-        return None, False
-    log_fn(f"  └ ✓ Grid found at {target_grid.rectangle()}", GREEN)
-
-    grid_rect = target_grid.rectangle()
-
-    # ── Step 2: Capture ─────────────────────────────────────
-    status_fn("CAPTURING", AMBER)
-    log_fn("  ┌ Step 2/7 · Capturing window image...", BLUE)
-    img = GrabWindow(main_form.handle, rect=grid_rect)
-    pixels        = img.load()
-    width, height = img.size
-    log_fn(f"  └ ✓ Captured {width}x{height}px  (saved: debug_grid.png)", GREEN)
-
-    # ── Step 3: Scan red row ─────────────────────────────────
+        raise RuntimeError("Error Code Grid not found")
     status_fn("SCANNING", AMBER)
-    log_fn("  ┌ Step 3/7 · Scanning for red highlighted row...", BLUE)
-
-    # sample RGB เพื่อ debug บนเครื่องอื่น
-    log_fn("  │ Sampling pixel colors (first 60px):", BLUE)
-    for y in range(0, min(height, 60), 6):
-        sample_colors = []
-        for x in range(0, width, max(width // 5, 1)):
-            r, g, b = pixels[x, y]
-            sample_colors.append(f"({r},{g},{b})")
-        log_fn(f"  │  y={y:3d} → {' '.join(sample_colors)}", TEXT_SEC)
-
-    first_red_y = None
-    max_pct     = 0.0
-
-    for y in range(height):
-        red_count = sum(1 for x in range(width) if is_red_bg(*pixels[x, y]))
-        pct       = red_count / width * 100
-        if pct > max_pct:
-            max_pct = pct
-        if pct > 5.0 and first_red_y is None:
-            first_red_y   = grid_rect.top + y
-            found_red_row = True
-            log_fn(f"  └ ✓ Red row at screen Y={first_red_y} "
-                   f"({red_count}/{width}px = {pct:.1f}%)", GREEN)
-
-    if not found_red_row:
-        log_fn(f"  └ ℹ No red rows found "
-               f"(max red% across all rows = {max_pct:.1f}%) → PASS", GREEN)
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.4)
+        img = capture_grid(main_form, target_grid)
+        debug_path = BASE / "debug_grid.png"
+        img.save(debug_path)
+        log_fn(f"Grid capture {attempt + 1} saved to {debug_path}", BLUE)
+        row = first_red_row(img)
+        if row is not None:
+            break
+    else:
+        log_fn("No red rows in three grid captures", GREEN)
         return None, False
 
-    # ── Step 4: Click red row ────────────────────────────────
+    found_red_row = True
     status_fn("SELECTING", AMBER)
-    log_fn("  ┌ Step 4/7 · Clicking red row...", BLUE)
-    main_rect = main_form.rectangle()
-    click_x   = grid_rect.left + (grid_rect.right - grid_rect.left) // 2
-    main_form.click_input(coords=(
-        click_x     - main_rect.left,
-        first_red_y - main_rect.top,
-    ))
+    coords = (img.width // 2, row)
+    click_x, first_red_y = win32gui.ClientToScreen(target_grid.handle, coords)
+    if (win32gui.GetClientRect(target_grid.handle)[2:] != img.size or
+            win32gui.WindowFromPoint((click_x, first_red_y)) != target_grid.handle):
+        raise RuntimeError("Error grid resized or covered before selection")
+    target_grid.click_input(coords=coords)
     time.sleep(0.5)
     log_fn(f"  └ ✓ Clicked at X={click_x}, Y={first_red_y}", GREEN)
 
@@ -581,7 +573,7 @@ def GetFirstRedErrorCode(main_form, phenomenon_value,
         add_btn = main_form.child_window(title="Add", class_name="TBitBtn")
         if not add_btn.exists():
             log_fn("  └ ⚠ Add button not found — skipping", AMBER)
-            return code, found_red_row
+            raise RuntimeError("Add button unavailable")
 
         codes = read_codes()
         check_availability(codes)
@@ -621,7 +613,7 @@ def GetFirstRedErrorCode(main_form, phenomenon_value,
         loc_edit = FocusLocationCode(rform)
         if not loc_edit:
             raise RuntimeError("Location Code field not found")
-        with choose_location(codes) as (location_code, uses):
+        with choose_location(codes, preview=test_mode) as (location_code, uses):
             try:
                 loc_edit.set_edit_text(location_code)
                 log_fn("  │  └ ✓ Location Code set", GREEN)
@@ -635,20 +627,16 @@ def GetFirstRedErrorCode(main_form, phenomenon_value,
                 log_fn("  │  └ ✓ Location Code set via clipboard", GREEN)
             if loc_edit.window_text().strip() != location_code:
                 raise RuntimeError("Location Code verification failed")
-        log_fn(f"  Location: {location_code} (use {uses}/2)", GREEN)
+        usage = "preview" if test_mode else f"use {uses}/2"
+        log_fn(f"  Location: {location_code} ({usage})", GREEN)
 
         # 7d Duty
         log_fn("  │ [7d] Filling Duty fields...", BLUE)
         FillDutyCombos(rform, duty_code, reason_code, handling, duty_department, log_fn)
 
-        # 7d OK
-        log_fn("  │ [7d] Clicking OK...", BLUE)
-        ClickOK(rform)
-        log_fn("  └ ✓ OK clicked · Repair Window closed", GREEN)
-
-        # 7e Click Finish
-        ClickFinish(main_form, log_fn)
-        log_fn("  └ ✓ Finish clicked", GREEN)
+        complete_repair(rform, main_form, log_fn, test_mode=test_mode)
+        if test_mode:
+            status_fn("TEST CANCELLED", BLUE)
 
     except Exception as e:
         print(f"[ERROR] {e}")
@@ -660,7 +648,7 @@ def GetFirstRedErrorCode(main_form, phenomenon_value,
 # ============================================================
 #  MAIN PROCESS
 # ============================================================
-def RunRepairProcess(sn, log_fn, status_fn):
+def RunRepairProcess(sn, log_fn, status_fn, *, test_mode):
     '''
     Main process to run the repair workflow.
     
@@ -738,7 +726,7 @@ def RunRepairProcess(sn, log_fn, status_fn):
             repair_form, phenomenon_value,
             failure_code,
             duty_code, reason_code, handling, duty_department,
-            log_fn, status_fn
+            log_fn, status_fn, test_mode=test_mode
         )
 
         # ── Result ───────────────────────────────────────────
@@ -746,7 +734,8 @@ def RunRepairProcess(sn, log_fn, status_fn):
         if red_row_exists:
             if code:
                 log_fn(f"  RESULT · Error code found : {code}", RED_ERR)
-                status_fn("ERROR FOUND", RED_ERR)
+                if not test_mode:
+                    status_fn("ERROR FOUND", RED_ERR)
             else:
                 log_fn("  RESULT · Red row detected but code UNREADABLE", RED_ERR)
                 status_fn("READ ERROR", RED_ERR)
@@ -870,6 +859,19 @@ class RepairGUI:
             command=lambda: self._on_scan(None), padx=18, pady=8)
         self.run_btn.pack(side="right")
 
+        modes = tk.Frame(self.root, bg=BG_DARK)
+        modes.pack(fill="x", padx=20, pady=(10, 0))
+        self.test_mode = tk.BooleanVar(value=True)
+        self.mode_buttons = []
+        for value, label in ((True, "TEST - Cancel"), (False, "REAL - OK + Finish")):
+            button = tk.Radiobutton(
+                modes, text=label, variable=self.test_mode, value=value,
+                font=self.f_btn, bg=BG_DARK, fg=BLUE if value else AMBER,
+                selectcolor=BG_PANEL, activebackground=BG_PANEL,
+                activeforeground=TEXT_PRI, cursor="hand2")
+            button.pack(side="left", padx=(0, 16))
+            self.mode_buttons.append(button)
+
         # ── log ──────────────────────────────────────────────
         tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x", padx=20, pady=(16, 0))
         lh = tk.Frame(self.root, bg=BG_DARK)
@@ -914,6 +916,8 @@ class RepairGUI:
         self.run_btn.config(state="normal", bg=AMBER)
         self.reset_btn.config(state="normal")
         self.locations_btn.config(state="normal")
+        for button in self.mode_buttons:
+            button.config(state="normal")
 
     def _set_busy(self):
         self.running = True
@@ -921,6 +925,8 @@ class RepairGUI:
         self.run_btn.config(state="disabled", bg=BORDER)
         self.reset_btn.config(state="disabled")
         self.locations_btn.config(state="disabled")
+        for button in self.mode_buttons:
+            button.config(state="disabled")
 
     def _log(self, message, color=None):
         def _write():
@@ -958,7 +964,9 @@ class RepairGUI:
             self._log("No serial number entered", RED_ERR)
             return
 
+        test_mode = self.test_mode.get()
         self._set_busy()
+        self._log("TEST - Cancel" if test_mode else "REAL - OK + Finish", AMBER)
         self._set_status("RUNNING...", AMBER)
         self._set_result("—", TEXT_SEC)
 
@@ -967,6 +975,7 @@ class RepairGUI:
                 sn=sn,
                 log_fn=self._log,
                 status_fn=self._set_status,
+                test_mode=test_mode,
             )
             if code is False:
                 self.root.after(0, lambda: self._set_result("Failed - check log", RED_ERR))

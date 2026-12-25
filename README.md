@@ -1,8 +1,9 @@
 ## Location rotation in repair_gui.py
 
-Keep Location code AC-198 B.xlsx beside the script or executable in a writable folder.
+Keep Location code.xlsx beside the script or executable in a writable folder.
 The app randomly selects from column B of SUM and enters only the selected location code.
-Each location has two uses across all serial numbers in this folder.
+REAL mode uses each location once in random order across all serial numbers.
+Only then does a second random round begin. After two rounds, use RESET LOCATIONS.
 Verified field entry consumes a use even if submission later fails.
 Keep location_usage.sqlite3 when updating the app. RESET clears the screen only.
 RESET LOCATIONS restores two uses for every code after confirmation.
@@ -153,3 +154,10 @@ The program will start filling in the serial number information automatically.
 
 
 
+
+## Repair mode in repair_gui.py
+
+Each launch starts in TEST. It fills the live form, clicks Cancel and skips Finish.
+Test scans respect existing location limits without consuming uses.
+Select REAL before scanning to click OK and Finish and count location usage.
+The selection stays active until changed or the program closes.
